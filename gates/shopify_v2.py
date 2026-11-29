@@ -139,6 +139,89 @@ def _is_persisted_stale(text):
 # ═══════════════════════════════════════════════════════════════════════
 MIN_PRICE          = 0.20
 SESSION_TIMEOUT    = 25
+
+# ── Storefront GraphQL sortKey "cheapest" fetch config ──
+MIN_VARIANT_PRICE   = 0.20
+SORTKEY_MIN_DELAY   = 0.3
+SORTKEY_MAX_DELAY   = 0.9
+
+
+def _make_ssl_ctx():
+    import ssl
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+async def safe_delay():
+    await asyncio.sleep(random.uniform(SORTKEY_MIN_DELAY, SORTKEY_MAX_DELAY))
+
+
+async def fetch_cheapest_via_sortkey(domain, proxy=None, target_variant_id=None):
+    """Fetch the cheapest purchasable variant via the Storefront GraphQL API
+    sorted by price ascending (fast single request). Returns a candidate dict
+    or None."""
+    import aiohttp
+    if not domain.startswith('http'):
+        domain = "https://" + domain
+    q = """
+    query CheapestProducts($first: Int!) {
+        products(first: $first, sortKey: PRICE, reverse: false) {
+            edges { node { handle variants(first: 20) { edges { node {
+                id priceV2 { amount currencyCode } availableForSale requiresShipping
+            }}}}}}}"""
+    headers = {
+        'Content-Type': 'application/json', 'Accept': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Origin': domain, 'Referer': domain + '/',
+    }
+    data = None
+    try:
+        connector = aiohttp.TCPConnector(ssl=_make_ssl_ctx(), limit=1, limit_per_host=1)
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            await safe_delay()
+            async with session.post(
+                f"{domain}/api/2024-01/graphql.json",
+                json={'query': q, 'variables': {'first': 100}},
+                headers=headers, proxy=proxy, timeout=timeout,
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+    except Exception:
+        return None
+    if not data or data.get('errors'):
+        return None
+    edges = (data.get('data', {}).get('products', {}) or {}).get('edges', []) or []
+    cheapest, cheapest_price, target = None, float('inf'), None
+    for edge in edges:
+        node = edge.get('node', {}) or {}
+        handle = node.get('handle', '')
+        for v in (node.get('variants', {}) or {}).get('edges', []) or []:
+            vn = v.get('node', {}) or {}
+            if not vn.get('availableForSale', True):
+                continue
+            vid = str(vn.get('id', '')).split('/')[-1]
+            try:
+                price = float(vn.get('priceV2', {}).get('amount', '0'))
+            except (ValueError, TypeError):
+                continue
+            entry = {
+                'site': domain, 'price': f"{price:.2f}",
+                'variant_id': vid, 'handle': handle,
+                'link': f"{domain}/products/{handle}",
+                'requires_shipping': bool(vn.get('requiresShipping', True)),
+            }
+            if target_variant_id and vid == str(target_variant_id):
+                target = entry
+                continue
+            if price < MIN_VARIANT_PRICE:
+                continue
+            if price < cheapest_price:
+                cheapest_price, cheapest = price, entry
+    return target if target_variant_id else cheapest
 VAULT_TIMEOUT      = 12
 RECEIPT_POLL_MAX   = 5
 RECEIPT_POLL_DELAY = 1.0
@@ -1493,12 +1576,10 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                 print(f"[warmup] ❌ proxy dead/unreachable — fail fast")
                 return False, "Change Proxy", gateway, variant_price_fallback, currency
 
-            # 🔥 FIX: Abort if this isn't a Shopify site
-            is_shopify = await verify_shopify_store(session, ourl, proxy, profile)
-            if not is_shopify:
-                print(f"[verify] ❌ Not a Shopify store (meta.json/cart.js failed)")
-                return False, "NOT_SHOPIFY", gateway, variant_price_fallback, currency
-            print(f"[verify] ✅ Confirmed Shopify store")
+            # No NOT_SHOPIFY validation — proceed straight into the Shopify
+            # checkout payload flow for every site (non-Shopify simply fails
+            # naturally downstream).
+            print(f"[verify] ➜ payload flow (no Shopify pre-check)")
 
             if variant_id:
                 res = await asyncio.gather(detect_store_currency(session, ourl, proxy, profile),
@@ -1507,12 +1588,25 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                 candidate = None
                 print(f"[detect] ✅ {time.time()-t0:.2f}s currency={currency} candidate=provided")
             else:
+                # Currency detect + cheapest fetch. Prefer the fast Storefront
+                # GraphQL sortKey approach; fall back to products.json scan.
                 res = await asyncio.gather(
                     detect_store_currency(session, ourl, proxy, profile),
-                    fetch_cheapest_candidate(session, ourl, profile, proxy),
                     return_exceptions=True)
                 if isinstance(res[0], str) and res[0]: currency = res[0]
-                candidate = res[1] if not isinstance(res[1], Exception) else None
+                candidate = None
+                try:
+                    candidate = await fetch_cheapest_via_sortkey(ourl, proxy=proxy)
+                    if candidate:
+                        print(f"[detect] ✅ sortkey cheapest {candidate['variant_id']} @ {candidate['price']}")
+                except Exception as _ske:
+                    print(f"[detect] sortkey failed: {str(_ske)[:80]}")
+                if not candidate:
+                    try:
+                        _c = await fetch_cheapest_candidate(session, ourl, profile, proxy)
+                        candidate = _c if not isinstance(_c, Exception) else None
+                    except Exception:
+                        candidate = None
                 print(f"[detect] ✅ {time.time()-t0:.2f}s currency={currency} candidate={'yes' if candidate else 'no'}")
 
             if not candidate and not variant_id:
