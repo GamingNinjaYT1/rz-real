@@ -98,10 +98,10 @@ def walk_once(p, args, site, card, mm, yy, cvv, phone, email, name):
     if args.get("proxy_user"):
         proxy["username"] = args["proxy_user"]
         proxy["password"] = args.get("proxy_pass", "")
-    b = p.chromium.launch(headless=True,
+    b = p.chromium.launch(headless=False,
                           args=["--no-sandbox", "--disable-dev-shm-usage",
                                 "--single-process", "--no-zygote", "--disable-gpu"],
-                          proxy=proxy)
+                          proxy=proxy, executable_path="/usr/bin/chromium")
     pg = b.new_page(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                                 "Chrome/131.0.0.0 Safari/537.36")
@@ -165,7 +165,7 @@ def walk_once(p, args, site, card, mm, yy, cvv, phone, email, name):
             # build can take a few extra seconds to paint; a "Couldn't verify"
             # rejection is deterministic for this IP → stop waiting
             rejected = False
-            for _ in range(9):
+            for _ in range(20):
                 cf = next((f for f in pg.frames if "api.razorpay.com" in f.url and "checkout" in f.url), None)
                 if cf and cf.evaluate("()=>!!(document.querySelector('input,button'))"):
                     opened = True

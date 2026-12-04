@@ -30,7 +30,7 @@ def main():
         if args.get("proxy_user"):
             proxy["username"] = args["proxy_user"]
             proxy["password"] = args.get("proxy_pass", "")
-        b = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"], proxy=proxy)
+        b = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"], proxy=proxy, executable_path="/usr/bin/chromium")
         try:
             pg = b.new_page(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                         "AppleWebKit/537.36 (KHTML, like Gecko) "

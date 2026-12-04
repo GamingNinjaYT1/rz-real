@@ -1,0 +1,4 @@
+flask
+curl_cffi
+aiohttp
+gunicorn

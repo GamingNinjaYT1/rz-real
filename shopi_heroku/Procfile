@@ -1,0 +1,1 @@
+web: gunicorn --workers 4 --threads 25 --timeout 180 --graceful-timeout 180 app:app
